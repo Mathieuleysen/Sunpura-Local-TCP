@@ -4,152 +4,147 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Any
+
+import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.helpers import config_validation as cv
 
-from .const import CONF_HOST, CONF_NAME, CONF_PORT, DEFAULT_TIMEOUT, DOMAIN
+from .const import CONF_DEV_MODE, CONF_HOST, CONF_PORT, DEFAULT_TIMEOUT, DOMAIN
 from .coordinator import SunpuraLocalCoordinator
-from .tcp_client import SunpuraBatteryClient
-from .tcp_manager import TCPClientManager
+from .tcp_client import SunpuraBatteryClient, SunpuraConnectionError
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.SENSOR, Platform.NUMBER]
+PLATFORMS = [Platform.BINARY_SENSOR, Platform.NUMBER, Platform.SELECT, Platform.SENSOR, Platform.SWITCH]
+
+# DeviceManagement registers that hold credentials on this firmware
+_DM_BLOCKED = {7, 54, 55, 56, 57}
+
+SERVICE_TRY_COMMAND = "try_command"
+SERVICE_READ_REGISTERS = "read_registers"
+SERVICE_SET_RAW_REGISTER = "set_raw_register"
+DEV_SERVICES = (SERVICE_TRY_COMMAND, SERVICE_READ_REGISTERS, SERVICE_SET_RAW_REGISTER)
+
+type SunpuraConfigEntry = ConfigEntry[SunpuraLocalCoordinator]
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    host: str = entry.data[CONF_HOST]
-    port: int = entry.data[CONF_PORT]
-    name: str = entry.data[CONF_NAME]
-
-    client = SunpuraBatteryClient(host, port, timeout=DEFAULT_TIMEOUT)
+async def async_setup_entry(hass: HomeAssistant, entry: SunpuraConfigEntry) -> bool:
+    client = SunpuraBatteryClient(entry.data[CONF_HOST], entry.data[CONF_PORT], connect_timeout=DEFAULT_TIMEOUT)
+    coordinator = SunpuraLocalCoordinator(hass, entry, client)
     try:
-        await client.async_connect()
-    except Exception as exc:
-        raise ConfigEntryNotReady(f"Cannot connect to {host}:{port} – {exc}") from exc
+        await coordinator.async_config_entry_first_refresh()
+    except ConfigEntryNotReady:
+        await client.async_close()
+        raise
 
-    coordinator = SunpuraLocalCoordinator(hass, client, name)
-    await coordinator.async_config_entry_first_refresh()
-
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    # ── Services ──────────────────────────────────────────────────────────────
-
-    async def handle_try_command(call: ServiceCall) -> None:
-        """Send any Get or Set command to the battery and log the response."""
-        direction = call.data.get("direction", "Get").strip()
-        command   = call.data.get("command",   "").strip()
-        raw_payload = call.data.get("payload",  "")
-
-        if not command:
-            _LOGGER.error("try_command: 'command' field is required")
-            return
-
-        payload: dict = {}
-        if raw_payload:
-            if isinstance(raw_payload, dict):
-                payload = raw_payload
-            else:
-                try:
-                    payload = json.loads(str(raw_payload))
-                except json.JSONDecodeError:
-                    _LOGGER.error("try_command: 'payload' is not valid JSON: %s", raw_payload)
-                    return
-
-        _LOGGER.warning("Sunpura try_command → %s %s  payload=%s", direction, command, payload)
-
-        if direction.lower() == "set":
-            resp = await coordinator.client.send_set(command, payload or None)
-        else:
-            resp = await coordinator.client.send_get(command, payload or None)
-
-        coordinator._last_set_response = resp
-        _LOGGER.warning("Sunpura try_command ← %s", resp)
-        await coordinator.async_request_refresh()
-
-    async def handle_read_registers(call: ServiceCall) -> None:
-        addresses = call.data.get("addresses", [])
-        if not addresses:
-            return
-        _LOGGER.warning("Sunpura read_registers → %s", addresses)
-        resp = await coordinator.client.get_control_parameters(addresses)
-        info = (resp or {}).get("ControlInfo") or {}
-        coordinator._register_scan = {
-            "ControlInfo": info,
-            "non_empty": {k: v for k, v in info.items() if str(v).strip() not in ("", "0", "None")},
-            "raw": resp,
-        }
-        _LOGGER.warning("Sunpura read_registers ← ControlInfo=%s", info)
-        await coordinator.async_request_refresh()
-
-    async def handle_set_raw_register(call: ServiceCall) -> None:
-        address = str(call.data.get("address", "")).strip()
-        value   = str(call.data.get("value",   "")).strip()
-        if not address or not value:
-            return
-        _LOGGER.warning("Sunpura set_raw_register → [%s]=%r", address, value)
-        resp = await coordinator.client.set_control_parameters({address: value})
-        coordinator._last_set_response = resp
-        _LOGGER.warning("Sunpura set_raw_register ← %s", resp)
-        await coordinator.async_request_refresh()
-
-    async def handle_scan_power_registers(call) -> None:
-        """Scan registers 3000-3150 and 4000-4050 for non-zero values."""
-        _LOGGER.warning("Sunpura scanning registers for non-zero power values ...")
-        await coordinator.async_scan_power_registers()
-        _LOGGER.warning("Sunpura scan done — check register_scan sensor attributes.")
-
-    hass.services.async_register(DOMAIN, "scan_power_registers", handle_scan_power_registers)
-
-    async def handle_probe_fast_command(call) -> None:
-        """Try commands that might bypass the 15-second firmware loop."""
-        power = int(call.data.get("power", 1000))
-        from datetime import datetime
-        start = datetime.now().strftime("%H:%M")
-
-        candidates = [
-            ("DirectPower",   {"Power": power}),
-            ("ForcedPower",   {"Power": power, "DevAddr": 1}),
-            ("PowerControl",  {"Power": power, "DevAddr": 1}),
-            ("EnergyControl", {"ForcedPower": power, "DevAddr": 1}),
-            ("SubDeviceControl", {"ControlsParameter": {
-                "DevTypeClass": 768, "DevAddr": 1, "IsThirdParty": False,
-                "CommSerialNum": 1, "DevType": 131, "Param": {"Power": power}
-            }}),
-        ]
-        results = {}
-        for cmd, payload in candidates:
-            resp = await coordinator.client.send_set(cmd, payload)
-            results[cmd] = resp
-            _LOGGER.warning("Sunpura probe_fast_command [%s] → %s", cmd, resp)
-            import asyncio
-            await asyncio.sleep(0.5)
-
-        coordinator._last_set_response = {"probe_results": results}
-        _LOGGER.warning("Sunpura probe_fast_command complete: %s", results)
-
-    hass.services.async_register(DOMAIN, "probe_fast_command", handle_probe_fast_command)
-    hass.services.async_register(DOMAIN, "try_command",        handle_try_command)
-    hass.services.async_register(DOMAIN, "read_registers",     handle_read_registers)
-    hass.services.async_register(DOMAIN, "set_raw_register",   handle_set_raw_register)
+    if entry.options.get(CONF_DEV_MODE):
+        _register_dev_services(hass, entry)
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-    _LOGGER.info("Sunpura Local Battery '%s' set up at %s:%s", name, host, port)
     return True
 
 
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def _async_update_listener(hass: HomeAssistant, entry: SunpuraConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: SunpuraConfigEntry) -> bool:
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
-        coordinator: SunpuraLocalCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
-        await coordinator.client.async_disconnect()
-        TCPClientManager.remove_instance(entry.data[CONF_HOST], entry.data[CONF_PORT])
+        await entry.runtime_data.client.async_close()
+        for service in DEV_SERVICES:
+            if hass.services.has_service(DOMAIN, service):
+                hass.services.async_remove(DOMAIN, service)
     return unloaded
+
+
+# ── Developer services (Developer mode option only) ──────────────────────────
+# Results are returned to the caller (service response), never stored in
+# entity attributes or logged above DEBUG, so nothing ends up in the recorder.
+
+
+def _register_dev_services(hass: HomeAssistant, entry: SunpuraConfigEntry) -> None:
+    coordinator = entry.runtime_data
+
+    def _payload(raw: Any) -> dict[str, Any]:
+        if not raw:
+            return {}
+        if isinstance(raw, dict):
+            return raw
+        try:
+            value = json.loads(str(raw))
+        except json.JSONDecodeError as exc:
+            raise HomeAssistantError(f"payload is not valid JSON: {exc}") from exc
+        if not isinstance(value, dict):
+            raise HomeAssistantError("payload must be a JSON object")
+        return value
+
+    async def try_command(call: ServiceCall) -> ServiceResponse:
+        direction = str(call.data.get("direction", "Get")).strip().lower()
+        command = str(call.data["command"]).strip()
+        payload = _payload(call.data.get("payload"))
+        if command == "DeviceManagement":
+            addrs = payload.get("RegDeviceManagementAddr") or []
+            if not addrs or any(int(a) in _DM_BLOCKED for a in addrs):
+                raise HomeAssistantError(
+                    "DeviceManagement: list explicit registers; 7 and 54–57 are blocked (they hold credentials)"
+                )
+        if command == "DataTransmission":
+            fc = int((payload.get("SetCommand") or {}).get("FunctionCode", 0))
+            if fc not in (3, 4):
+                raise HomeAssistantError("DataTransmission: only read function codes 3 and 4 are allowed")
+        try:
+            if direction == "set":
+                reply = await coordinator.client.set(command, payload or None)
+            else:
+                reply = await coordinator.client.get(command, payload or None)
+        except SunpuraConnectionError as exc:
+            raise HomeAssistantError(str(exc)) from exc
+        _LOGGER.debug("try_command %s %s → %s", direction, command, reply)
+        return {"response": reply}
+
+    async def read_registers(call: ServiceCall) -> ServiceResponse:
+        addresses = [int(a) for a in call.data["addresses"]]
+        try:
+            regs = await coordinator.client.get_control_parameters(addresses)
+        except SunpuraConnectionError as exc:
+            raise HomeAssistantError(str(exc)) from exc
+        return {"registers": regs or {}}
+
+    async def set_raw_register(call: ServiceCall) -> ServiceResponse:
+        address = str(call.data["address"]).strip()
+        value = str(call.data["value"]).strip()
+        try:
+            reply = await coordinator.client.set_control_parameters({address: value})
+        except SunpuraConnectionError as exc:
+            raise HomeAssistantError(str(exc)) from exc
+        await coordinator.async_request_refresh()
+        return {"response": reply}
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_TRY_COMMAND, try_command,
+        schema=vol.Schema({
+            vol.Optional("direction", default="Get"): vol.In(["Get", "Set", "get", "set"]),
+            vol.Required("command"): cv.string,
+            vol.Optional("payload"): vol.Any(dict, cv.string),
+        }),
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_READ_REGISTERS, read_registers,
+        schema=vol.Schema({vol.Required("addresses"): vol.All(cv.ensure_list, [vol.Coerce(int)])}),
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_SET_RAW_REGISTER, set_raw_register,
+        schema=vol.Schema({vol.Required("address"): cv.string, vol.Required("value"): cv.string}),
+        supports_response=SupportsResponse.OPTIONAL,
+    )

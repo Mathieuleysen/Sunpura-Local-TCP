@@ -3,21 +3,21 @@
     "step": {
       "user": {
         "title": "Connect to Sunpura Battery",
-        "description": "Enter the local network details for your Sunpura EMS battery hub. The battery must be reachable at the given IP before you can continue.",
+        "description": "Enter the local network details of your Sunpura (AECC) battery. Only one client can be connected to the battery at a time.",
         "data": {
           "host": "IP Address",
           "port": "TCP Port",
           "name": "Device Name"
         },
         "data_description": {
-          "host": "Static local IP of your battery (e.g. 192.168.0.1)",
-          "port": "TCP port the battery listens on (typically 6001 or 8001)",
+          "host": "Static local IP of the battery's WiFi dongle",
+          "port": "TCP port of the local API (normally 8080)",
           "name": "Friendly name shown in Home Assistant"
         }
       }
     },
     "error": {
-      "cannot_connect": "Cannot connect – check the IP, port, and that the battery is online.",
+      "cannot_connect": "Cannot connect – check the IP and port, that the battery is online, and that no other client (script, other integration) is connected to it.",
       "unknown": "Unexpected error – see the Home Assistant log for details."
     },
     "abort": {
@@ -27,18 +27,169 @@
   "options": {
     "step": {
       "init": {
-        "title": "Reconfigure Sunpura Battery",
-        "description": "Update the connection details. Home Assistant will reconnect immediately.",
+        "title": "Sunpura Battery options",
+        "description": "Connection details and optional features. Saving reloads the integration.",
         "data": {
           "host": "IP Address",
           "port": "TCP Port",
-          "name": "Device Name"
+          "name": "Device Name",
+          "modbus_telemetry": "Modbus telemetry (temperatures, fault status, lifetime counters)",
+          "developer_mode": "Developer mode (raw debug services)"
+        },
+        "data_description": {
+          "modbus_telemetry": "Reads a few small register blocks once a minute through the battery's pass-through. Energy Charged/Discharged then follow the battery's own counters, continuing from their current value.",
+          "developer_mode": "Registers try_command, read_registers and set_raw_register. Leave off for daily use."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "ac_charging_power": {
+        "name": "AC Charging Power"
+      },
+      "battery_discharging_power": {
+        "name": "Battery Discharging Power"
+      },
+      "battery_soc": {
+        "name": "Battery SOC"
+      },
+      "battery_charging_power": {
+        "name": "Battery Charging Power"
+      },
+      "ac_power": {
+        "name": "AC Power"
+      },
+      "backup_power": {
+        "name": "Backup Power"
+      },
+      "pv_power": {
+        "name": "PV Power"
+      },
+      "meter_power": {
+        "name": "Meter Power"
+      },
+      "grid_output_power": {
+        "name": "Grid Output Power"
+      },
+      "storage_status": {
+        "name": "Storage Status"
+      },
+      "pv_radiator_temperature": {
+        "name": "PV Radiator Temperature"
+      },
+      "inverter_temperature": {
+        "name": "Inverter Temperature"
+      },
+      "transformer_temperature": {
+        "name": "Transformer Temperature"
+      },
+      "available_charge_power": {
+        "name": "Available Charge Power"
+      },
+      "nominal_power": {
+        "name": "Nominal Power"
+      },
+      "nominal_battery_power": {
+        "name": "Nominal Battery Power"
+      },
+      "alarm_flags": {
+        "name": "Alarm Flags"
+      },
+      "lifetime_energy_charged": {
+        "name": "Lifetime Energy Charged"
+      },
+      "lifetime_energy_discharged": {
+        "name": "Lifetime Energy Discharged"
+      },
+      "lifetime_energy_to_grid": {
+        "name": "Lifetime Energy to Grid"
+      },
+      "wifi_signal": {
+        "name": "WiFi Signal"
+      },
+      "clock_drift": {
+        "name": "Clock Drift"
+      },
+      "energy_charged": {
+        "name": "Energy Charged"
+      },
+      "energy_discharged": {
+        "name": "Energy Discharged"
+      }
+    },
+    "binary_sensor": {
+      "fault": {
+        "name": "Fault"
+      },
+      "recovery_charge": {
+        "name": "Recovery Charge"
+      }
+    },
+    "number": {
+      "power_setpoint": {
+        "name": "Power Setpoint"
+      },
+      "min_soc": {
+        "name": "Minimum SOC"
+      },
+      "max_soc": {
+        "name": "Maximum SOC"
+      }
+    },
+    "select": {
+      "work_mode": {
+        "name": "Work Mode"
+      }
+    },
+    "switch": {
+      "ems_enabled": {
+        "name": "EMS Enabled"
+      }
+    }
+  },
+  "services": {
+    "try_command": {
+      "name": "Try command",
+      "description": "Send a Get or Set command and return the battery's reply. DeviceManagement needs explicit registers (credential registers are blocked); DataTransmission allows only read function codes.",
+      "fields": {
+        "direction": {
+          "name": "Direction",
+          "description": "Get or Set"
+        },
+        "command": {
+          "name": "Command",
+          "description": "Command name, e.g. EnergyParameter or Energycontrolparameters"
+        },
+        "payload": {
+          "name": "Payload",
+          "description": "Optional JSON object added to the request"
         }
       }
     },
-    "error": {
-      "cannot_connect": "Cannot connect – check the IP, port, and that the battery is online.",
-      "unknown": "Unexpected error – see the Home Assistant log for details."
+    "read_registers": {
+      "name": "Read control registers",
+      "description": "Read Energycontrolparameters registers and return their values.",
+      "fields": {
+        "addresses": {
+          "name": "Addresses",
+          "description": "List of register addresses"
+        }
+      }
+    },
+    "set_raw_register": {
+      "name": "Set raw register",
+      "description": "Write one control register. No validation – you can misconfigure the battery with this.",
+      "fields": {
+        "address": {
+          "name": "Address",
+          "description": "Register address, e.g. 3023"
+        },
+        "value": {
+          "name": "Value",
+          "description": "Value to write"
+        }
+      }
     }
   }
 }

@@ -2,6 +2,7 @@
   "name": "Sunpura Local TCP Control",
   "domain": "sunpura_local",
   "documentation": "https://github.com/Mathieuleysen/Sunpura-Local-TCP",
-  "homeassistant": "2024.1.0",
-  "iot_class": "local_polling"
+  "homeassistant": "2024.12.0",
+  "iot_class": "local_polling",
+  "render_readme": true
 }

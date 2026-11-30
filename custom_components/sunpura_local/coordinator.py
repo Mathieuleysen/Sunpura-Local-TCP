@@ -1,210 +1,469 @@
-"""DataUpdateCoordinator for the Sunpura Local Battery integration."""
+"""DataUpdateCoordinator for the Sunpura Local Battery integration.
+
+Fast path (every POLL_INTERVAL s): one EnergyParameter request – power, SOC.
+Slow path: at most ONE extra small request per fast cycle, round-robin, so the
+power sensors never wait more than about a second:
+  * control register read-back (work mode, setpoint slot, SOC limits)
+  * dongle status (clock, WiFi signal)
+  * Modbus blocks via DataTransmission (only with the Modbus option enabled):
+    temperatures, status/fault, lifetime counters, energy to grid
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
-from typing import Any, Dict
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .const import (
-    DOMAIN, POLL_INTERVAL, MIN_POLL_INTERVAL, MAX_BATTERY_POWER_W,
-    MODE_REGISTERS, REG_MIN_SOC, REG_MAX_SOC,
+    CONF_MODBUS,
+    DEFAULT_MAX_SOC,
+    DEFAULT_MIN_SOC,
+    DM_CLOCK,
+    DM_FIRMWARE,
+    DM_HW_VERSION,
+    DM_IDENTITY_REGISTERS,
+    DM_MODEL_CODE,
+    DM_RSSI,
+    DM_SERIAL,
+    DM_STATUS_REGISTERS,
+    DOMAIN,
+    FAILURE_TOLERANCE,
+    MB_COUNTERS,
+    MB_DEVICE_STATUS,
+    MB_STATUS,
+    MB_TEMPS,
+    MB_TO_GRID,
+    MODE_CUSTOM,
+    MODE_DISABLED,
+    MODE_REGISTERS,
+    MODE_SELF_CONSUMPTION,
+    POLL_INTERVAL,
+    MIN_POLL_INTERVAL,
+    READBACK_REGISTERS,
+    RECOVERY_SOC,
+    REG_AI_SMART_CHARGE,
+    REG_AI_SMART_DISC,
+    REG_CONTROL_TIME1,
+    REG_CUSTOM_MODE,
+    REG_EMS_ENABLE,
+    REG_MAX_SOC,
+    REG_MIN_SOC,
+    REQUEST_TIMEOUT,
+    SET_TIMEOUT,
+    SLOT_DISABLED,
+    SLOW_INTERVAL,
 )
-from .tcp_client import SunpuraBatteryClient
+from .tcp_client import ModbusError, SunpuraBatteryClient, SunpuraConnectionError
 
 _LOGGER = logging.getLogger(__name__)
 
-# ── Register map (confirmed from live scan) ───────────────────────────────────
-# 3000  EMS enable           1 = on
-# 3003  controlTime1         active power schedule slot  ← we write here
-# 3023  min discharge SOC    (10 %)
-# 3024  max charge SOC       (98 %)
-# 3030  custom mode          1 = on
-#
-# Time-slot format (11 fields):
-#   "switch,start,end,power,temp,mode,0,0,0,chargingSOC,dischargingSOC"
-#   e.g. "1,14:02,23:59,-2400,0,6,0,0,0,100,10"
-#
-# SIGN CONVENTION (confirmed empirically and from live cloud behaviour):
-#   register negative → charge    (e.g. -2400 = charge at 2400 W)
-#   register positive → discharge (e.g. +2400 = discharge at 2400 W)
-# ─────────────────────────────────────────────────────────────────────────────
+# Storage_list power values arrive in tenths of a watt
+_TENTHS_KEYS = {
+    "PvChargingPower", "AcChargingPower", "BatteryDischargingPower",
+    "AcInActivePower", "OffGridLoadPower", "BatteryChargingPower",
+    "Pv1Power", "Pv2Power", "Pv3Power", "Pv4Power",
+}
 
-_SLOT_DISABLED   = "0,00:00,00:00,0,0,0,0,0,0,100,10"
-_CHARGING_SOC    = 100
-_DISCHARGING_SOC = 10
+_SLOW_FAILURE_BACKOFF = 600   # s – pause a slow job after repeated failures
+_SLOW_FAILURES_BEFORE_BACKOFF = 3
+_CONTROL_READBACK_INTERVAL = 30
 
 
-def _now_hhmm() -> str:
-    """Return the current local time as HH:MM."""
-    return datetime.now().strftime("%H:%M")
+@dataclass
+class _SlowJob:
+    name: str
+    func: Callable[[], Awaitable[None]]
+    interval: float
+    needs_modbus: bool = False
+    next_due: float = 0.0
+    failures: int = 0
+    disabled: bool = False
 
 
-class SunpuraLocalCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
+@dataclass
+class DeviceIdentity:
+    serial: str | None = None
+    firmware: str | None = None
+    hw_version: str | None = None
+    model_code: str | None = None
 
-    def __init__(self, hass: HomeAssistant, client: SunpuraBatteryClient,
-                 device_name: str, poll_interval: int = POLL_INTERVAL) -> None:
-        self.client = client
-        self.device_name = device_name
-        self._last_set_response: Any = "never sent"
-        self._register_scan: Any = None
-        self._consecutive_failures: int = 0
-        self._last_good_data: Dict[str, Any] | None = None
-        self._failure_tolerance: int = 5
+
+def _i16(word: int) -> int:
+    return word - 0x10000 if word & 0x8000 else word
+
+
+def parse_slot(slot: str | None) -> int | None:
+    """Return the power setpoint (W, + = charge, − = discharge) encoded in a slot string."""
+    if not slot:
+        return None
+    parts = slot.split(",")
+    if len(parts) < 4:
+        return None
+    try:
+        enabled = parts[0].strip() == "1"
+        reg_power = int(float(parts[3]))
+    except ValueError:
+        return None
+    return -reg_power if enabled else 0
+
+
+class SunpuraLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Polls the battery and holds everything the entities show."""
+
+    config_entry: ConfigEntry
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        client: SunpuraBatteryClient,
+        poll_interval: int = POLL_INTERVAL,
+    ) -> None:
         super().__init__(
-            hass, _LOGGER,
-            name=f"{DOMAIN}_{device_name}",
+            hass,
+            _LOGGER,
+            config_entry=entry,
+            name=f"{DOMAIN}_{entry.title}",
             update_interval=timedelta(seconds=max(poll_interval, MIN_POLL_INTERVAL)),
         )
+        self.client = client
+        self.modbus_enabled: bool = bool(entry.options.get(CONF_MODBUS, False))
+
+        self.identity = DeviceIdentity()
+        self.control: dict[str, str] = {}
+        self.modbus: dict[int, int] = {}            # register -> raw u16 word
+        self.modbus_updated: dict[str, float] = {}  # job name -> monotonic time of last success
+        self.wifi_rssi: int | None = None
+        self.clock_drift: float | None = None
+
+        self.recovery_active: bool = False
+        self._failures = 0
+        self._in_outage = False
+        self._last_good: dict[str, Any] | None = None
+
+        start = time.monotonic()
+        jobs = [
+            _SlowJob("control", self._job_control, _CONTROL_READBACK_INTERVAL),
+            _SlowJob("dongle", self._job_dongle, SLOW_INTERVAL),
+            _SlowJob("temps", self._job_temps, SLOW_INTERVAL, needs_modbus=True),
+            _SlowJob("status", self._job_status, SLOW_INTERVAL, needs_modbus=True),
+            _SlowJob("counters", self._job_counters, SLOW_INTERVAL, needs_modbus=True),
+            _SlowJob("to_grid", self._job_to_grid, SLOW_INTERVAL, needs_modbus=True),
+        ]
+        # Stagger: job i becomes due i fast cycles after start
+        for i, job in enumerate(jobs):
+            job.next_due = start + i * POLL_INTERVAL
+        self._jobs = jobs
+
+    # ── Setup ─────────────────────────────────────────────────────────────────
 
     async def _async_setup(self) -> None:
-        await self.client.async_connect()
+        """Connect and read identity + control state once before entities exist."""
+        try:
+            await self.client.async_connect()
+        except SunpuraConnectionError as exc:
+            raise UpdateFailed(str(exc)) from exc
+        try:
+            info = await self.client.get_device_management(DM_IDENTITY_REGISTERS)
+        except SunpuraConnectionError:
+            info = None
+        if info:
+            self.identity = DeviceIdentity(
+                serial=_clean(info.get(str(DM_SERIAL))),
+                firmware=_clean(info.get(str(DM_FIRMWARE))),
+                hw_version=_clean(info.get(str(DM_HW_VERSION))),
+                model_code=_clean(info.get(str(DM_MODEL_CODE))),
+            )
+        try:
+            await self._job_control()
+        except SunpuraConnectionError:
+            pass
 
-    async def _async_update_data(self) -> Dict[str, Any]:
-        raw = await self.client.get_energy_parameters()
+    # ── Fast poll ─────────────────────────────────────────────────────────────
 
-        valid = (
-            raw is not None
-            and raw.get("Storage_list")
-            and raw.get("SSumInfoList")
-        )
+    async def _async_update_data(self) -> dict[str, Any]:
+        try:
+            raw = await self.client.get_energy_parameters(timeout=REQUEST_TIMEOUT)
+        except SunpuraConnectionError as exc:
+            _LOGGER.debug("Poll failed: %s", exc)
+            raw = None
 
+        valid = bool(raw and raw.get("Storage_list") and raw.get("SSumInfoList"))
         if not valid:
-            self._consecutive_failures += 1
-            if (self._consecutive_failures <= self._failure_tolerance
-                    and self._last_good_data is not None):
-                _LOGGER.debug(
-                    "Incomplete/missing poll response (%d/%d) — keeping last known data",
-                    self._consecutive_failures, self._failure_tolerance,
-                )
-                return self._last_good_data
+            self._failures += 1
+            if self._failures <= FAILURE_TOLERANCE and self._last_good is not None:
+                return self._last_good
+            self._in_outage = True
             raise UpdateFailed(
                 f"No valid response from {self.client.host}:{self.client.port} "
-                f"after {self._consecutive_failures} consecutive failures"
+                f"after {self._failures} consecutive failures"
             )
 
-        self._consecutive_failures = 0
-        self._last_good_data = raw
+        assert raw is not None
+        self._failures = 0
+        self._last_good = raw
+        self._update_recovery(raw)
+        self._in_outage = False
+
+        await self._run_one_slow_job()
         return raw
 
-    # ── Accessors ─────────────────────────────────────────────────────────────
+    def _update_recovery(self, raw: dict[str, Any]) -> None:
+        soc = _to_float(((raw.get("Storage_list") or [{}])[0]).get("BatterySoc"))
+        if soc is None:
+            return
+        if not self.recovery_active and soc < RECOVERY_SOC and (soc == 0 or self._in_outage):
+            _LOGGER.info("Battery restart detected (SOC %s%%) – recovery charge to %d%% expected", soc, RECOVERY_SOC)
+            self.recovery_active = True
+        elif self.recovery_active and soc >= RECOVERY_SOC:
+            _LOGGER.info("Recovery charge finished (SOC %s%%)", soc)
+            self.recovery_active = False
+
+    async def _run_one_slow_job(self) -> None:
+        now = time.monotonic()
+        due = [
+            job for job in self._jobs
+            if not job.disabled
+            and job.next_due <= now
+            and (self.modbus_enabled or not job.needs_modbus)
+        ]
+        if not due:
+            return
+        job = min(due, key=lambda j: j.next_due)
+        try:
+            await job.func()
+        except ModbusError as exc:
+            if exc.code == 0x02:
+                _LOGGER.info("Slow read '%s' not supported by this firmware (%s) – disabled", job.name, exc)
+                job.disabled = True
+                return
+            job.failures += 1
+            _LOGGER.debug("Slow read '%s' failed: %s", job.name, exc)
+        except (SunpuraConnectionError, ValueError) as exc:
+            job.failures += 1
+            _LOGGER.debug("Slow read '%s' failed: %s", job.name, exc)
+        except Exception:  # never let a slow read break the fast poll
+            job.failures += 1
+            _LOGGER.exception("Slow read '%s' raised unexpectedly", job.name)
+        else:
+            job.failures = 0
+        if job.failures >= _SLOW_FAILURES_BEFORE_BACKOFF:
+            _LOGGER.debug("Slow read '%s' backing off for %ds", job.name, _SLOW_FAILURE_BACKOFF)
+            job.failures = 0
+            job.next_due = time.monotonic() + _SLOW_FAILURE_BACKOFF
+        else:
+            job.next_due = time.monotonic() + job.interval
+
+    # ── Slow jobs ─────────────────────────────────────────────────────────────
+
+    async def _job_control(self) -> None:
+        regs = await self.client.get_control_parameters(READBACK_REGISTERS, timeout=REQUEST_TIMEOUT)
+        if regs is None:
+            raise ValueError("no control read-back")
+        self.control.update(regs)
+
+    async def _job_dongle(self) -> None:
+        info = await self.client.get_device_management(DM_STATUS_REGISTERS)
+        if info is None:
+            raise ValueError("no dongle status")
+        rssi = _to_float(info.get(str(DM_RSSI)))
+        self.wifi_rssi = int(rssi) if rssi is not None and rssi < 0 else None
+        clock = _clean(info.get(str(DM_CLOCK)))
+        self.clock_drift = None
+        if clock:
+            try:
+                naive = datetime.strptime(clock, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                pass
+            else:
+                device_time = naive.replace(tzinfo=dt_util.get_default_time_zone())
+                self.clock_drift = round((device_time - dt_util.now()).total_seconds())
+
+    async def _read_block(self, name: str, block: tuple[int, int]) -> None:
+        start, count = block
+        words = await self.client.read_holding_registers(start, count)
+        if words is None:
+            raise ValueError(f"no answer for {start} x{count}")
+        for i, word in enumerate(words):
+            self.modbus[start + i] = word
+        self.modbus_updated[name] = time.monotonic()
+
+    async def _job_temps(self) -> None:
+        await self._read_block("temps", MB_TEMPS)
+
+    async def _job_status(self) -> None:
+        await self._read_block("status", MB_STATUS)
+
+    async def _job_counters(self) -> None:
+        await self._read_block("counters", MB_COUNTERS)
+
+    async def _job_to_grid(self) -> None:
+        await self._read_block("to_grid", MB_TO_GRID)
+
+    # ── Accessors for entities ────────────────────────────────────────────────
 
     @property
-    def storage(self) -> Dict[str, Any]:
+    def storage(self) -> dict[str, Any]:
         if not self.data:
             return {}
         return (self.data.get("Storage_list") or [{}])[0]
 
     @property
-    def summary(self) -> Dict[str, Any]:
+    def summary(self) -> dict[str, Any]:
         return self.data.get("SSumInfoList", {}) if self.data else {}
 
-    _STORAGE_POWER_KEYS = {
-        "PvChargingPower", "AcChargingPower", "BatteryDischargingPower",
-        "AcInActivePower", "OffGridLoadPower", "BatteryChargingPower",
-        "Pv1Power", "Pv2Power", "Pv3Power", "Pv4Power",
-    }
-
-    def storage_val(self, key: str, default: Any = None) -> Any:
-        val = self.storage.get(key, default)
+    def storage_val(self, key: str) -> float | int | None:
+        val = _to_float(self.storage.get(key))
         if val is None:
-            return default
-        if key in self._STORAGE_POWER_KEYS:
-            try:
-                return round(float(val) / 10, 1)
-            except (TypeError, ValueError):
-                return val
-        return val
+            return None
+        if key in _TENTHS_KEYS:
+            return round(val / 10, 1)
+        return int(val) if val == int(val) else val
 
-    def summary_val(self, key: str, default: Any = None) -> Any:
-        return self.summary.get(key, default)
+    def summary_val(self, key: str) -> float | None:
+        return _to_float(self.summary.get(key))
 
-    # ── Power setpoint ─────────────────────────────────────────────────────────
+    def _fresh(self, job: str) -> bool:
+        """Slow data counts as current for three slow rounds."""
+        if not self.modbus_enabled:
+            return False
+        stamp = self.modbus_updated.get(job)
+        return stamp is not None and time.monotonic() - stamp < 3 * SLOW_INTERVAL + 30
 
-    async def async_set_power_setpoint(self, watts: float) -> bool:
-        """Write the power setpoint to register 3003 (controlTime1).
+    def temperature(self, register: int) -> float | None:
+        if not self._fresh("temps"):
+            return None
+        start, count = MB_TEMPS
+        words = [self.modbus.get(start + i) for i in range(count)]
+        if any(w is None for w in words) or all(w == 0 for w in words):
+            return None  # inverter idle/asleep: it reports exact zeros
+        return round(_i16(self.modbus[register]) * 0.1, 1)
 
-        Sign convention (confirmed empirically):
-            UI +2400 W = charge    → register value -2400
-            UI -2400 W = discharge → register value +2400
-        """
-        power_w = int(watts)
-        reg_power = -power_w
+    def status_word(self, register: int, signed: bool = False) -> int | None:
+        if not self._fresh("status") or register not in self.modbus:
+            return None
+        word = self.modbus[register]
+        return _i16(word) if signed else word
 
-        start_time = _now_hhmm()
+    def status_u32(self, register: int) -> int | None:
+        if not self._fresh("status") or register not in self.modbus or register + 1 not in self.modbus:
+            return None
+        return self.modbus[register] | (self.modbus[register + 1] << 16)
 
-        if power_w == 0:
-            slot1 = _SLOT_DISABLED
-        else:
-            slot1 = (
-                f"1,{start_time},23:59,{reg_power},0,6,0,0,0,"
-                f"{_CHARGING_SOC},{_DISCHARGING_SOC}"
+    def lifetime_kwh(self, register: int) -> float | None:
+        job = "to_grid" if register >= MB_TO_GRID[0] else "counters"
+        if not self._fresh(job) or register not in self.modbus or register + 1 not in self.modbus:
+            return None
+        return round((self.modbus[register] | (self.modbus[register + 1] << 16)) * 0.1, 1)
+
+    @property
+    def fault(self) -> bool | None:
+        status = self.status_word(MB_DEVICE_STATUS)
+        return None if status is None else status != 0
+
+    # Control state from read-back
+    @property
+    def setpoint_w(self) -> int | None:
+        return parse_slot(self.control.get(REG_CONTROL_TIME1))
+
+    @property
+    def min_soc(self) -> int | None:
+        return _to_int(self.control.get(REG_MIN_SOC))
+
+    @property
+    def max_soc(self) -> int | None:
+        return _to_int(self.control.get(REG_MAX_SOC))
+
+    @property
+    def work_mode(self) -> str | None:
+        if not self.control:
+            return None
+        if self.control.get(REG_EMS_ENABLE) == "0":
+            return MODE_DISABLED
+        if self.control.get(REG_CUSTOM_MODE) == "1":
+            return MODE_CUSTOM
+        if self.control.get(REG_AI_SMART_CHARGE) == "1" and self.control.get(REG_AI_SMART_DISC) == "1":
+            return MODE_SELF_CONSUMPTION
+        return None
+
+    # ── Writes (always followed by a read-back) ──────────────────────────────
+
+    async def _write(self, values: dict[str, str], what: str) -> None:
+        try:
+            reply = await self.client.set_control_parameters(values, timeout=SET_TIMEOUT)
+        except SunpuraConnectionError as exc:
+            raise HomeAssistantError(f"Sunpura: {what} failed – {exc}") from exc
+        failed = (reply or {}).get("SetFailedField") or (reply or {}).get("SetFailedParameters")
+        if failed:
+            raise HomeAssistantError(f"Sunpura: battery rejected {what}: {failed}")
+        if reply is None:
+            _LOGGER.debug("%s: no acknowledgement – verifying by read-back", what)
+        try:
+            await self._job_control()
+        except (SunpuraConnectionError, ValueError) as exc:
+            if reply is None:
+                raise HomeAssistantError(f"Sunpura: {what} not confirmed (no reply, read-back failed)") from exc
+            return
+        mismatched = {k: v for k, v in values.items() if k in self.control and self.control[k] != v}
+        if mismatched:
+            raise HomeAssistantError(
+                f"Sunpura: {what} not applied – battery reports "
+                + ", ".join(f"{k}={self.control[k]!r}" for k in mismatched)
             )
+        # push the confirmed state to all entities right away
+        self.async_update_listeners()
 
-        payload = {
-            "3000": "1",
-            "3003": slot1,
-        }
+    async def async_set_power_setpoint(self, watts: float) -> None:
+        """+W = charge, −W = discharge, 0 = idle. Writes slot 1 (register 3003)."""
+        power_w = int(round(watts))
+        if power_w == 0:
+            slot = SLOT_DISABLED
+        else:
+            max_soc = self.max_soc or DEFAULT_MAX_SOC
+            min_soc = self.min_soc or DEFAULT_MIN_SOC
+            # 00:00–23:59 keeps the slot valid all day regardless of device clock drift
+            slot = f"1,00:00,23:59,{-power_w},0,6,0,0,0,{max_soc},{min_soc}"
+        # Only EMS enable + the slot: the battery rejects this write when the
+        # work-mode registers are included.
+        await self._write({REG_EMS_ENABLE: "1", REG_CONTROL_TIME1: slot}, f"setpoint {power_w:+d} W")
 
-        _LOGGER.info(
-            "Sunpura SET power %+d W → reg_power=%+d → 3003=%r",
-            power_w, reg_power, slot1,
-        )
-
-        resp = await self.client.set_control_parameters(payload)
-        self._last_set_response = resp
-        return resp is not None
-
-    # ── Work mode & SOC ────────────────────────────────────────────────────────
-
-    async def async_set_work_mode(self, mode: str) -> bool:
+    async def async_set_work_mode(self, mode: str) -> None:
         registers = MODE_REGISTERS.get(mode)
         if registers is None:
-            return False
-        resp = await self.client.set_control_parameters(registers)
-        self._last_set_response = resp
-        return resp is not None
+            raise HomeAssistantError(f"Unknown work mode {mode!r}")
+        await self._write(dict(registers), f"work mode {mode}")
 
-    async def async_set_min_soc(self, value: int) -> bool:
-        resp = await self.client.set_control_parameters({"3023": str(value)})
-        self._last_set_response = resp
-        return resp is not None
+    async def async_set_ems(self, enabled: bool) -> None:
+        await self._write({REG_EMS_ENABLE: "1" if enabled else "0"}, "EMS " + ("on" if enabled else "off"))
 
-    async def async_set_max_soc(self, value: int) -> bool:
-        resp = await self.client.set_control_parameters({"3002": str(value)})
-        self._last_set_response = resp
-        return resp is not None
+    async def async_set_soc_limit(self, register: str, value: int) -> None:
+        await self._write({register: str(int(value))}, f"SOC limit {register}={int(value)}")
 
-    # ── Register scan ──────────────────────────────────────────────────────────
 
-    async def async_scan_power_registers(self) -> None:
-        all_addrs = list(range(3000, 3150)) + list(range(4000, 4050))
-        batch_size = 10
-        all_results: dict = {}
-        raw_batches: list = []
+def _clean(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return None if text in ("", "NULL", "None") else text
 
-        for i in range(0, len(all_addrs), batch_size):
-            batch = all_addrs[i:i + batch_size]
-            resp = await self.client.get_control_parameters(batch)
-            if resp is None:
-                continue
-            raw_batches.append(resp)
-            params = (resp.get("ControlInfo")
-                      or resp.get("GetParameters")
-                      or resp.get("Parameters")
-                      or resp.get("SetParameters")
-                      or {})
-            if isinstance(params, dict):
-                for addr, val in params.items():
-                    str_val = str(val).strip()
-                    if str_val not in ("", "0", "None"):
-                        all_results[addr] = str_val
 
-        self._register_scan = {
-            "non_empty_registers": all_results,
-            "all_batches": raw_batches,
-        }
-        _LOGGER.info("Sunpura register scan: %s", all_results)
+def _to_float(value: Any) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int(value: Any) -> int | None:
+    val = _to_float(value)
+    return None if val is None else int(val)

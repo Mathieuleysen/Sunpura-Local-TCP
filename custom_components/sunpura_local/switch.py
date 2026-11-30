@@ -1,89 +1,42 @@
-"""Switch platform – EMS master enable/disable for Sunpura Local Battery."""
+"""Switch platform: EMS master enable."""
 
 from __future__ import annotations
 
-import logging
+from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_HOST, CONF_NAME, CONF_PORT, DOMAIN, REG_EMS_ENABLE
 from .coordinator import SunpuraLocalCoordinator
-
-_LOGGER = logging.getLogger(__name__)
-
-
-async def async_setup_entry(
-    hass: HomeAssistant,
-    config_entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
-) -> None:
-    coordinator: SunpuraLocalCoordinator = hass.data[DOMAIN][config_entry.entry_id]
-    async_add_entities([SunpuraEmsSwitch(coordinator, config_entry)])
+from .entity import SunpuraEntity
 
 
-class SunpuraEmsSwitch(CoordinatorEntity[SunpuraLocalCoordinator], SwitchEntity):
-    """Master EMS on/off switch — mirrors ControlEnableStatus (register 3000)."""
+async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback) -> None:
+    coordinator: SunpuraLocalCoordinator = entry.runtime_data
+    async_add_entities([SunpuraEmsSwitch(coordinator)])
+
+
+class SunpuraEmsSwitch(SunpuraEntity, SwitchEntity):
+    """Mirrors ControlEnableStatus from the fast poll (register 3000)."""
 
     _attr_icon = "mdi:battery-sync"
-    _attr_has_entity_name = True
-    _attr_name = "EMS Enabled"
 
-    def __init__(
-        self,
-        coordinator: SunpuraLocalCoordinator,
-        config_entry: ConfigEntry,
-    ) -> None:
-        super().__init__(coordinator)
-        self._config_entry = config_entry
-        self._attr_unique_id = f"{config_entry.entry_id}_ems_enabled"
-        self._optimistic: bool | None = None
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        host = self._config_entry.data[CONF_HOST]
-        port = self._config_entry.data[CONF_PORT]
-        name = self._config_entry.data[CONF_NAME]
-        return DeviceInfo(
-            identifiers={(DOMAIN, f"{host}:{port}")},
-            name=name,
-            manufacturer="Mathieu",
-            model="EMS Battery Hub for Sunpura",
-        )
+    def __init__(self, coordinator: SunpuraLocalCoordinator) -> None:
+        super().__init__(coordinator, "ems_enabled")
 
     @property
     def is_on(self) -> bool | None:
-        val = self.coordinator.summary.get("ControlEnableStatus")
-        if val is not None:
-            return bool(int(val))
-        return self._optimistic
+        value = self.coordinator.summary_val("ControlEnableStatus")
+        if value is not None:
+            return bool(int(value))
+        reg = self.coordinator.control.get("3000")
+        return None if reg is None else reg == "1"
 
-    @property
-    def available(self) -> bool:
-        return self.coordinator.last_update_success
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_ems(True)
+        await self.coordinator.async_request_refresh()
 
-    async def async_turn_on(self, **kwargs) -> None:
-        resp = await self.coordinator.client.set_control_parameters(
-            {REG_EMS_ENABLE: "1"}
-        )
-        if resp is not None:
-            self._optimistic = True
-            self.async_write_ha_state()
-            await self.coordinator.async_request_refresh()
-        else:
-            _LOGGER.error("Failed to enable EMS")
-
-    async def async_turn_off(self, **kwargs) -> None:
-        resp = await self.coordinator.client.set_control_parameters(
-            {REG_EMS_ENABLE: "0"}
-        )
-        if resp is not None:
-            self._optimistic = False
-            self.async_write_ha_state()
-            await self.coordinator.async_request_refresh()
-        else:
-            _LOGGER.error("Failed to disable EMS")
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_ems(False)
+        await self.coordinator.async_request_refresh()
