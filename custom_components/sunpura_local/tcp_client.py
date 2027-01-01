@@ -17,7 +17,7 @@ import json
 import logging
 from typing import Any
 
-from .const import MODBUS_MAX_COUNT, MODBUS_UNIT
+from .const import MODBUS_MAX_COUNT, MODBUS_UNIT, RECONNECT_AFTER_TIMEOUTS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -130,6 +130,7 @@ class SunpuraBatteryClient:
         self._writer: asyncio.StreamWriter | None = None
         self._buffer = bytearray()
         self._serial = 0
+        self._timeouts = 0
         self._lock = asyncio.Lock()
 
     # ── Connection ──────────────────────────────────────────────────────────
@@ -188,10 +189,21 @@ class SunpuraBatteryClient:
             try:
                 self._writer.write((json.dumps(payload) + "\n").encode("utf-8"))
                 await self._writer.drain()
-                return await self._wait_for_reply(command, serial, timeout)
+                reply = await self._wait_for_reply(command, serial, timeout)
             except (OSError, asyncio.IncompleteReadError, ConnectionError) as exc:
                 await self.async_close()
                 raise SunpuraConnectionError(f"{verb} {command}: {exc}") from exc
+            if reply is not None:
+                self._timeouts = 0
+                return reply
+            # A socket can be dead without an error, e.g. after the battery lost
+            # power. Reopen it on the next request instead of waiting for TCP.
+            self._timeouts += 1
+            if self._timeouts >= RECONNECT_AFTER_TIMEOUTS:
+                _LOGGER.debug("%d requests unanswered – reconnecting", self._timeouts)
+                self._timeouts = 0
+                await self.async_close()
+            return None
 
     async def _wait_for_reply(self, command: str, serial: int, timeout: float) -> dict[str, Any] | None:
         assert self._reader is not None

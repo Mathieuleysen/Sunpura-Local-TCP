@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.1.1 — 2027-01-01
+
+### 🐛 Fixed
+- **A single false 0 % reading no longer triggers the recovery charge.** After a short communication hiccup the battery can answer once with charge level, power and status all at 0. The integration now keeps the last good values and only accepts such a reply after 3 in a row (about 18 seconds). A real battery restart is still detected, about 12 seconds later than before. 
+- **One bad counter reading can no longer add thousands of kWh to the Energy Dashboard.** If the battery's lifetime counters read 0 or go back, the energy totals hold until 3 reads in a row (about 3 minutes) confirm it. A real inverter swap is still handled.
+- **Faster recovery from a dead connection.** After 3 unanswered requests in a row the connection is reopened.
+- **Integration icon.** The icon now sits in `custom_components/sunpura_local/brand/`, where Home Assistant 2026.3 and later looks for it.
+
+### 🔧 Improved
+- **Fewer requests to the battery.** The periodic settings read is skipped when a write was just read back, and the "to grid" counter is only read when its sensor is enabled.
+
 ## v1.1.0 — 2026-11-30
 
 A big reliability and feature update. Existing entities keep their entity IDs, your Energy Dashboard history is preserved, and the device is merged rather than duplicated — just update and restart.

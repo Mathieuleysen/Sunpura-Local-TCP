@@ -25,6 +25,9 @@ POLL_INTERVAL = 6           # seconds – fast EnergyParameter poll
 MIN_POLL_INTERVAL = 6       # seconds – hard floor to avoid flooding the device
 SLOW_INTERVAL = 60          # seconds – one full round of slow reads
 FAILURE_TOLERANCE = 5       # fast polls that may fail before entities go unavailable
+RECONNECT_AFTER_TIMEOUTS = 3  # unanswered requests in a row before the socket is reopened
+COUNTER_CONFIRMATIONS = 3     # reads in a row before a counter that went back is believed
+ZERO_REPLY_CONFIRMATIONS = 3  # all-zero battery replies in a row before they are believed
 MAX_BATTERY_POWER_W = 2400  # watts – rated max charge/discharge
 
 # ─── Control registers (JSON "Energycontrolparameters") ─────────────────────

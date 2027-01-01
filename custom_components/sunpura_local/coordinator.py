@@ -21,11 +21,13 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_MODBUS,
+    COUNTER_CONFIRMATIONS,
     DEFAULT_MAX_SOC,
     DEFAULT_MIN_SOC,
     DM_CLOCK,
@@ -62,6 +64,7 @@ from .const import (
     SET_TIMEOUT,
     SLOT_DISABLED,
     SLOW_INTERVAL,
+    ZERO_REPLY_CONFIRMATIONS,
 )
 from .tcp_client import ModbusError, SunpuraBatteryClient, SunpuraConnectionError
 
@@ -148,6 +151,8 @@ class SunpuraLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self.recovery_active: bool = False
         self._failures = 0
+        self._zero_replies = 0
+        self._counter_doubts = 0
         self._in_outage = False
         self._last_good: dict[str, Any] | None = None
 
@@ -211,6 +216,20 @@ class SunpuraLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         assert raw is not None
         self._failures = 0
+
+        # After a communication hiccup the dongle can answer once with SOC, power
+        # and status all zero. Believe that only when it persists.
+        if _is_zero_reply(raw):
+            self._zero_replies += 1
+            # Right after start-up there is nothing to hold on to: take it as is.
+            if self._last_good is not None and self._zero_replies < ZERO_REPLY_CONFIRMATIONS:
+                _LOGGER.debug("Ignoring all-zero reply %d/%d", self._zero_replies, ZERO_REPLY_CONFIRMATIONS)
+                if not self._in_outage:
+                    return self._last_good
+                raise UpdateFailed("Battery answered with all-zero data – waiting for confirmation")
+        else:
+            self._zero_replies = 0
+
         self._last_good = raw
         self._update_recovery(raw)
         self._in_outage = False
@@ -236,6 +255,7 @@ class SunpuraLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not job.disabled
             and job.next_due <= now
             and (self.modbus_enabled or not job.needs_modbus)
+            and (job.name != "to_grid" or self._to_grid_wanted())
         ]
         if not due:
             return
@@ -271,6 +291,11 @@ class SunpuraLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if regs is None:
             raise ValueError("no control read-back")
         self.control.update(regs)
+        # Also runs after every write: push back the periodic read-back so the
+        # battery is not asked the same thing twice.
+        for job in self._jobs:
+            if job.name == "control":
+                job.next_due = time.monotonic() + job.interval
 
     async def _job_dongle(self) -> None:
         info = await self.client.get_device_management(DM_STATUS_REGISTERS)
@@ -305,7 +330,39 @@ class SunpuraLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._read_block("status", MB_STATUS)
 
     async def _job_counters(self) -> None:
-        await self._read_block("counters", MB_COUNTERS)
+        start, count = MB_COUNTERS
+        words = await self.client.read_holding_registers(start, count)
+        if words is None:
+            raise ValueError(f"no answer for {start} x{count}")
+        # A lifetime counter never goes back, except after an inverter swap. A
+        # single bad (e.g. all-zero) answer must not reach the energy totals:
+        # the jump back up would be booked as thousands of kWh.
+        doubtful = False
+        for i in range(0, count, 2):
+            new = words[i] | (words[i + 1] << 16)
+            old_words = self.modbus.get(start + i), self.modbus.get(start + i + 1)
+            if None in old_words:
+                doubtful |= new == 0
+            else:
+                doubtful |= new < (old_words[0] | (old_words[1] << 16))
+        if doubtful:
+            self._counter_doubts += 1
+            if self._counter_doubts < COUNTER_CONFIRMATIONS:
+                _LOGGER.debug("Ignoring doubtful energy counters %s", words)
+                return
+        self._counter_doubts = 0
+        for i, word in enumerate(words):
+            self.modbus[start + i] = word
+        self.modbus_updated["counters"] = time.monotonic()
+
+    def _to_grid_wanted(self) -> bool:
+        """Only ask for the grid counter when its sensor is enabled."""
+        registry = er.async_get(self.hass)
+        entity_id = registry.async_get_entity_id(
+            "sensor", DOMAIN, f"{self.config_entry.entry_id}_lifetime_energy_to_grid"
+        )
+        entry = registry.async_get(entity_id) if entity_id else None
+        return entry is not None and entry.disabled_by is None
 
     async def _job_to_grid(self) -> None:
         await self._read_block("to_grid", MB_TO_GRID)
@@ -448,6 +505,17 @@ class SunpuraLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_set_soc_limit(self, register: str, value: int) -> None:
         await self._write({register: str(int(value))}, f"SOC limit {register}={int(value)}")
+
+
+def _is_zero_reply(raw: dict[str, Any]) -> bool:
+    """True when SOC, status and every battery power in a reply are zero."""
+    storage = (raw.get("Storage_list") or [{}])[0]
+    if _to_float(storage.get("BatterySoc")) != 0:
+        return False
+    return not any(
+        _to_float(storage.get(key))
+        for key in ("StorageStatus", "AcChargingPower", "BatteryDischargingPower", "BatteryChargingPower")
+    )
 
 
 def _clean(value: Any) -> str | None:

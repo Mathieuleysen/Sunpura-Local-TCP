@@ -249,13 +249,4 @@ The pass-through only handles **small** Modbus reads (≤ 23 registers). Raw Mod
 
 ---
 
-## 🧪 Development
-
-Tests run against a simulated battery inside a real Home Assistant test environment:
-
-```bash
-pip install -r requirements_test.txt
-pytest
-```
-
 See [CHANGELOG.md](CHANGELOG.md) for the release history.
